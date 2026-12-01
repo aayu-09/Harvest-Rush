@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Harvest Rush</title>
+<style>
+  html,body{margin:0;height:100%;background:#1a1410}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{width:100%;max-width:calc(100vh * 4 / 3);aspect-ratio:4/3;touch-action:none;display:block}
+</style>
+</head>
+<body>
+<canvas id="g" width="800" height="600"></canvas>
+<script>
+/* ===== HARVEST RUSH =====
+   Harvest ripe crops before they rot, dash to scare off the crows,
+   hit the daily quota, then pick an upgrade. Survive as many days as you can. */
+const cv = document.getElementById("g"), ctx = cv.getContext("2d");
+const W = 800, H = 600;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const FONT = 'Georgia, "Times New Roman", serif';
+
+// ---------- sound (made with code, no files needed) ----------
+let ac;
+function snd(f, d, type = "square", v = 0.06, slide = 0) {
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+    o.type = type; o.frequency.setValueAtTime(f, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, f + slide), t + d);
+    g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+    o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + d);
+  } catch (e) {}
+}
+
+// ---------- state ----------
+let state = "title";            // title | play | up | over
+let day, score, dayScore, quota, timeLeft, combo, comboT, crowT, retry, shake = 0;
+let player, plots = [], crows = [], parts = [], floats = [], cards = [];
+let mods, best = 0;
+try { best = +localStorage.getItem("harvestBest") || 0; } catch (e) {}
+
+const UPGRADES = [
+  { n: "Swift Boots",   d: "Move 15% faster",        f: m => m.speed *= 1.15 },
+  { n: "Fertilizer",    d: "Crops grow 25% faster",  f: m => m.grow *= 1.25 },
+  { n: "Long Legs",     d: "Dash recharges 25% faster", f: m => m.cd *= 0.75 },
+  { n: "Scarecrow",     d: "Crows arrive 30% less",  f: m => m.crow *= 1.3 },
+  { n: "Big Basket",    d: "All points +20%",        f: m => m.pts *= 1.2 },
+  { n: "Golden Seeds",  d: "More golden crops",      f: m => m.gold += 0.08 },
+  { n: "Spring Legs",   d: "Bounce Back lasts 2s longer", f: m => m.bb += 2 },
+];
+
+function start() {
+  day = 1; score = 0; combo = 0; comboT = 0;
+  mods = { speed: 1, grow: 1, cd: 1.4, crow: 1, pts: 1, gold: 0.1, bb: 4 }; retry = 1;
+  player = { x: W / 2, y: 500, dash: 0, cool: 0, dx: 0, dy: -1, face: 1, vx: 0, vy: 0, stun: 0, buff: 0, inv: 0 };
+  plots = [];
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 5; c++)
+    plots.push({ x: 150 + c * 125, y: 200 + r * 105, stage: 0, t: 0, wait: rnd(0.3, 2.5), gold: false });
+  newDay(); state = "play"; snd(440, 0.15, "triangle", 0.08, 300);
+}
+function newDay() {
+  timeLeft = 45; dayScore = 0; quota = 90 + day * 70; crows = []; crowT = 3;
+}
+function endDay() {
+  if (dayScore >= quota) {
+    cards = [...UPGRADES].sort(() => Math.random() - 0.5).slice(0, 3)
+      .map((u, i) => ({ u, x: 70 + i * 235, y: 250, w: 210, h: 200 }));
+    state = "up"; snd(660, 0.3, "triangle", 0.08, 400);
+  } else if (retry > 0) {
+    // BOUNCE BACK: one free retry of the day per run
+    retry--; score -= dayScore; newDay(); state = "bb"; snd(330, 0.4, "triangle", 0.08, 300);
+  } else {
+    state = "over"; snd(200, 0.6, "sawtooth", 0.08, -120);
+    if (score > best) { best = score; try { localStorage.setItem("harvestBest", best); } catch (e) {} }
+  }
+}
+function pick(i) {
+  if (!cards[i]) return;
+  cards[i].u.f(mods); day++; newDay(); state = "play"; snd(520, 0.12, "triangle", 0.08, 200);
+}
+
+// ---------- input ----------
+const keys = {}; let ptr = null;
+function act() {
+  if (state === "title" || state === "over") start();
+  else if (state === "play") dash();
+  else if (state === "bb") state = "play";
+}
+addEventListener("keydown", e => {
+  keys[e.code] = 1;
+  if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+  if ((e.code === "Space" || e.code === "ShiftLeft") && !e.repeat) act();
+  if (state === "up" && "123".includes(e.key) && e.key) pick(+e.key - 1);
+});
+addEventListener("keyup", e => keys[e.code] = 0);
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+cv.addEventListener("pointerdown", e => {
+  e.preventDefault(); const p = pos(e);
+  if (state === "title" || state === "over") return start();
+  if (state === "bb") { state = "play"; return; }
+  if (state === "up") { cards.forEach((c, i) => { if (p.x > c.x && p.x < c.x + c.w && p.y > c.y && p.y < c.y + c.h) pick(i); }); return; }
+  if (p.x > 680 && p.y > 500) return dash();
+  ptr = p;
+});
+cv.addEventListener("pointermove", e => { if (ptr) ptr = pos(e); });
+addEventListener("pointerup", () => ptr = null);
+
+function dash() {
+  if (player.cool > 0 || player.dash > 0 || player.stun > 0) return;
+  player.dash = 0.2; player.cool = mods.cd; snd(300, 0.15, "sawtooth", 0.05, 500);
+}
+
+// ---------- effects ----------
+function burst(x, y, color, n = 10, sp = 120) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.28, s = rnd(30, sp);
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 30, life: rnd(0.3, 0.7), max: 0.7, color, size: rnd(2, 5) });
+  }
+}
+function float(x, y, txt, color = "#fff") { floats.push({ x, y, txt, color, life: 1 }); }
+function gain(base, x, y, label) {
+  const pts = Math.round(base * (1 + Math.min(combo, 12) * 0.15) * mods.pts * (player.buff > 0 ? 2 : 1));
+  score += pts; dayScore += pts; float(x, y - 20, (label || "+") + pts, label ? "#9ff" : "#ffe27a");
+}
+
+// A diving crow bonks you: you get flung, bounce off the field edges, then BOUNCE BACK stronger
+function hitPlayer(c) {
+  const a = Math.atan2(player.y - c.y, player.x - c.x);
+  player.vx = Math.cos(a) * 640; player.vy = Math.sin(a) * 640;
+  player.stun = 0.9; combo = 0; shake = 9; c.st = "out";
+  burst(player.x, player.y, "#fff", 14); float(player.x, player.y - 30, "BONK!", "#ff9a7a");
+  snd(140, 0.3, "sawtooth", 0.09, -80);
+}
+
+// ---------- update ----------
+function update(dt) {
+  shake = Math.max(0, shake - dt * 30);
+  parts.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.life -= dt; });
+  parts = parts.filter(p => p.life > 0);
+  floats.forEach(f => { f.y -= 40 * dt; f.life -= dt * 0.9; });
+  floats = floats.filter(f => f.life > 0);
+  if (state !== "play") return;
+
+  // player movement: keyboard or hold-pointer
+  let dx = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  let dy = (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+  if (ptr && !dx && !dy) {
+    const d = Math.hypot(ptr.x - player.x, ptr.y - player.y);
+    if (d > 10) { dx = (ptr.x - player.x) / d; dy = (ptr.y - player.y) / d; }
+  }
+  const len = Math.hypot(dx, dy);
+  if (len) { dx /= len; dy /= len; player.dx = dx; player.dy = dy; if (dx) player.face = Math.sign(dx); }
+  player.buff = Math.max(0, player.buff - dt); player.inv = Math.max(0, player.inv - dt);
+  if (player.stun > 0) {
+    // knocked back: slide and bounce off the edges of the field
+    player.stun -= dt; player.x += player.vx * dt; player.y += player.vy * dt;
+    if (player.x < 20 || player.x > W - 20) { player.vx *= -0.85; player.x = Math.min(W - 20, Math.max(20, player.x)); snd(250, 0.06, "triangle", 0.05); }
+    if (player.y < 110 || player.y > H - 20) { player.vy *= -0.85; player.y = Math.min(H - 20, Math.max(110, player.y)); snd(250, 0.06, "triangle", 0.05); }
+    player.vx *= 0.985; player.vy *= 0.985;
+    if (player.stun <= 0) {
+      player.buff = mods.bb; player.inv = 1.5; burst(player.x, player.y, "#7dff7d", 20, 160);
+      float(player.x, player.y - 36, "BOUNCE BACK! 2x", "#7dff7d"); snd(440, 0.3, "triangle", 0.09, 500);
+    }
+  } else {
+    const sp = player.dash > 0 ? 650 : 230 * mods.speed * (player.buff > 0 ? 1.3 : 1);
+    const mx = player.dash > 0 ? player.dx : dx, my = player.dash > 0 ? player.dy : dy;
+    player.x = Math.min(W - 20, Math.max(20, player.x + mx * sp * dt));
+    player.y = Math.min(H - 20, Math.max(110, player.y + my * sp * dt));
+  }
+  player.dash = Math.max(0, player.dash - dt); player.cool = Math.max(0, player.cool - dt);
+  if (player.dash > 0 && Math.random() < 0.8) burst(player.x, player.y + 10, "#f5deb3", 1, 40);
+
+  // crops
+  for (const p of plots) {
+    p.pop = Math.max(0, (p.pop || 0) - dt);
+    if (p.stage === 0) {
+      p.wait -= dt;
+      if (p.wait <= 0) { p.stage = 1; p.t = p.back ? 1.8 : 0; p.back = false; p.pop = 0.5; p.gold = Math.random() < mods.gold; }
+      continue;
+    }
+    p.t += dt * mods.grow;
+    if (p.stage < 4) p.stage = p.t < 3 ? 1 : p.t < 6 ? 2 : p.t < 11 ? 3 : 4;
+    if (p.t > 16) { p.stage = 0; p.wait = rnd(1, 3); }
+    if (player.stun <= 0 && dist(player, p) < 36) {
+      if (p.stage === 3) {
+        combo++; comboT = 2;
+        gain(p.gold ? 50 : 10, p.x, p.y);
+        burst(p.x, p.y, p.gold ? "#ffd700" : "#ff8c1a", p.gold ? 18 : 10);
+        snd(500 + Math.min(combo, 12) * 45, 0.12, "square", 0.05);
+        if (p.gold) { shake = 5; snd(900, 0.25, "triangle", 0.08, 500); }
+        p.stage = 0; p.wait = rnd(1.5, 3.5);
+      } else if (p.stage === 4) {
+        burst(p.x, p.y, "#6b5a3a", 6); p.stage = 0; p.wait = rnd(1, 2.5);
+      }
+    }
+  }
+  comboT -= dt; if (comboT <= 0) combo = 0;
+
+  // crows
+  crowT -= dt;
+  if (crowT <= 0) {
+    const targets = plots.filter(p => p.stage >= 2 && !crows.some(c => c.plot === p));
+    const side = Math.random() < 0.5;
+    const sx = side ? rnd(0, W) : (Math.random() < 0.5 ? -20 : W + 20), sy = side ? -20 : rnd(0, 150);
+    if (Math.random() < Math.min(0.5, 0.15 + day * 0.07)) {
+      crows.push({ x: sx, y: sy, plot: null, st: "dive", t: 4, flap: 0 });      // diver: hunts YOU
+    } else if (targets.length) {
+      crows.push({ x: sx, y: sy, plot: targets[Math.floor(Math.random() * targets.length)], st: "in", t: 0, flap: 0 });
+    }
+    crowT = rnd(1.6, 3.2) / (1 + day * 0.12) * mods.crow;
+  }
+  for (const c of crows) {
+    c.flap += dt * 14;
+    if (c.st === "in") {
+      if (c.plot.stage < 2) { c.st = "out"; continue; }
+      const d = dist(c, c.plot), s = 110 + day * 12;
+      c.x += (c.plot.x - c.x) / d * s * dt; c.y += (c.plot.y - 14 - c.y) / d * s * dt;
+      if (d < 18) { c.st = "eat"; c.t = 0.8; }
+    } else if (c.st === "dive") {
+      c.t -= dt; const d = dist(c, player) + 0.01, s = 140 + day * 10;
+      c.x += (player.x - c.x) / d * s * dt; c.y += (player.y - c.y) / d * s * dt;
+      if (c.t <= 0) c.st = "out";
+      if (d < 26 && player.dash <= 0 && player.stun <= 0 && player.inv <= 0) hitPlayer(c);
+    } else if (c.st === "eat") {
+      c.t -= dt;
+      if (c.t <= 0) {
+        if (c.plot.stage >= 2) { c.plot.stage = 0; c.plot.wait = rnd(1, 2); c.plot.back = true; burst(c.plot.x, c.plot.y, "#222", 8); snd(160, 0.2, "sawtooth", 0.06, -60); shake = 3; }
+        c.st = "out";
+      }
+    } else { c.y -= 260 * dt; c.x += (c.x < W / 2 ? -80 : 80) * dt; }
+    if (player.dash > 0 && c.st !== "out" && dist(player, c) < 44) {
+      c.st = "out"; gain(15, c.x, c.y, "SHOO +"); burst(c.x, c.y, "#333", 12); shake = 4; snd(700, 0.12, "square", 0.06, -300);
+    }
+  }
+  crows = crows.filter(c => c.y > -60);
+
+  timeLeft -= dt;
+  if (timeLeft <= 0) endDay();
+}
+
+// ---------- draw ----------
+function txt(s, x, y, size, color = "#fff", align = "center", weight = "bold") {
+  ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align;
+  ctx.lineWidth = Math.max(3, size / 7); ctx.strokeStyle = "rgba(30,15,5,.85)"; ctx.lineJoin = "round";
+  ctx.strokeText(s, x, y); ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+function drawBG() {
+  const p = state === "play" ? 1 - timeLeft / 45 : 0.3;
+  const sky = ctx.createLinearGradient(0, 0, 0, 110);
+  sky.addColorStop(0, `rgb(${110 + p * 120},${180 - p * 80},${230 - p * 120})`);
+  sky.addColorStop(1, `rgb(${250},${220 - p * 60},${160 - p * 60})`);
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, 130);
+  ctx.fillStyle = "#fff3b0"; ctx.beginPath();           // sun crossing the sky
+  ctx.arc(60 + p * 680, 75 - Math.sin(p * Math.PI) * 45, 22, 0, 6.28); ctx.fill();
+  ctx.fillStyle = "#6d8a4a"; ctx.beginPath(); ctx.moveTo(0, 130);
+  for (let x = 0; x <= W; x += 40) ctx.lineTo(x, 100 + Math.sin(x * 0.02) * 14);
+  ctx.lineTo(W, 130); ctx.fill();
+  const g = ctx.createLinearGradient(0, 120, 0, H);
+  g.addColorStop(0, "#8fb350"); g.addColorStop(1, "#5e8a34");
+  ctx.fillStyle = g; ctx.fillRect(0, 120, W, H - 120);
+  for (const p of plots) {                               // soil beds
+    ctx.fillStyle = "#4a2f1b"; ctx.beginPath(); ctx.ellipse(p.x, p.y + 8, 42, 26, 0, 0, 6.28); ctx.fill();
+    ctx.fillStyle = "#5d3b22"; ctx.beginPath(); ctx.ellipse(p.x, p.y + 5, 38, 22, 0, 0, 6.28); ctx.fill();
+  }
+}
+function drawCrop(p) {
+  const x = p.x, y = p.y;
+  ctx.save(); const sc = 1 + Math.abs(Math.sin((p.pop || 0) * 12)) * (p.pop || 0) * 1.2;
+  ctx.translate(x, y); ctx.scale(sc, sc); ctx.translate(-x, -y);
+  if (p.stage === 1) { ctx.fillStyle = "#58b947"; ctx.beginPath(); ctx.arc(x, y, 5, 0, 6.28); ctx.fill(); }
+  else if (p.stage === 2) {
+    ctx.strokeStyle = "#3f9a3a"; ctx.lineWidth = 4; ctx.beginPath();
+    ctx.moveTo(x, y + 6); ctx.lineTo(x - 10, y - 8); ctx.moveTo(x, y + 6); ctx.lineTo(x + 10, y - 8); ctx.moveTo(x, y + 6); ctx.lineTo(x, y - 14); ctx.stroke();
+    ctx.fillStyle = "#c9b24a"; ctx.beginPath(); ctx.arc(x, y + 4, 6, 0, 6.28); ctx.fill();
+  } else if (p.stage === 3) {
+    const pulse = 1 + Math.sin(Date.now() / 150) * 0.06;
+    if (p.gold) { ctx.fillStyle = "rgba(255,215,0,.3)"; ctx.beginPath(); ctx.arc(x, y, 30 * pulse, 0, 6.28); ctx.fill(); }
+    ctx.fillStyle = p.gold ? "#ffd21f" : "#ff8a1f"; ctx.strokeStyle = p.gold ? "#b58900" : "#b5560a"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(x, y, 19 * pulse, 16 * pulse, 0, 0, 6.28); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = "rgba(0,0,0,.2)"; ctx.beginPath(); ctx.moveTo(x, y - 15); ctx.quadraticCurveTo(x - 8, y, x, y + 15); ctx.stroke();
+    ctx.fillStyle = "#3f7d2a"; ctx.fillRect(x - 2, y - 24, 5, 10);
+  } else if (p.stage === 4) {
+    ctx.fillStyle = "#6e6a4a"; ctx.beginPath(); ctx.ellipse(x, y + 2, 15, 11, 0, 0, 6.28); ctx.fill();
+    ctx.fillStyle = "#8c9a3a"; ctx.beginPath(); ctx.arc(x - 4, y, 3, 0, 6.28); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawCrow(c) {
+  ctx.save(); ctx.translate(c.x, c.y);
+  ctx.fillStyle = "rgba(0,0,0,.18)"; ctx.beginPath(); ctx.ellipse(0, 26, 12, 4, 0, 0, 6.28); ctx.fill();
+  const w = Math.sin(c.flap) * (c.st === "eat" ? 3 : 10);
+  ctx.fillStyle = "#1c1c26";
+  ctx.beginPath(); ctx.ellipse(0, 0, 14, 9, 0, 0, 6.28); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-4, 0); ctx.lineTo(-18, -12 - w); ctx.lineTo(-8, 4); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(4, 0); ctx.lineTo(18, -12 - w); ctx.lineTo(8, 4); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -8, 6, 0, 6.28); ctx.fill();
+  ctx.fillStyle = "#f2b134"; ctx.beginPath(); ctx.moveTo(-2, -9); ctx.lineTo(-2, -5); ctx.lineTo(-10, -7); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.fillRect(1, -10, 2, 2);
+  ctx.restore();
+}
+function drawPlayer() {
+  const p = player; ctx.save(); ctx.translate(p.x, p.y);
+  if (p.buff > 0) { ctx.fillStyle = "rgba(125,255,125,.25)"; ctx.beginPath(); ctx.arc(0, 0, 32 + Math.sin(Date.now() / 100) * 3, 0, 6.28); ctx.fill(); }
+  if (p.stun > 0) ctx.rotate(Date.now() / 70);
+  ctx.scale(p.face, 1);
+  ctx.fillStyle = "rgba(0,0,0,.22)"; ctx.beginPath(); ctx.ellipse(0, 18, 16, 6, 0, 0, 6.28); ctx.fill();
+  ctx.fillStyle = "#3b6fb6"; ctx.beginPath(); ctx.ellipse(0, 6, 12, 14, 0, 0, 6.28); ctx.fill();     // overalls
+  ctx.fillStyle = "#f1c27d"; ctx.beginPath(); ctx.arc(0, -10, 9, 0, 6.28); ctx.fill();               // head
+  ctx.fillStyle = "#e0b04a"; ctx.beginPath(); ctx.ellipse(0, -16, 20, 5, 0, 0, 6.28); ctx.fill();   // hat brim
+  ctx.beginPath(); ctx.ellipse(0, -20, 10, 7, 0, 0, 6.28); ctx.fill();
+  ctx.fillStyle = "#a33"; ctx.fillRect(-10, -19, 20, 3);
+  ctx.fillStyle = "#222"; ctx.fillRect(3, -11, 2, 3);
+  ctx.restore();
+}
+function drawHUD() {
+  txt("Day " + day, 20, 36, 26, "#fff", "left");
+  txt("Score " + score, W - 20, 36, 26, "#fff", "right");
+  ctx.fillStyle = "rgba(0,0,0,.4)"; ctx.fillRect(W / 2 - 150, 16, 300, 16);   // quota bar
+  ctx.fillStyle = dayScore >= quota ? "#7dff7d" : "#ffc933"; ctx.fillRect(W / 2 - 150, 16, 300 * Math.min(1, dayScore / quota), 16);
+  txt(`Quota ${Math.min(dayScore, quota)} / ${quota}`, W / 2, 58, 16);
+  ctx.fillStyle = "rgba(0,0,0,.4)"; ctx.fillRect(W / 2 - 150, 66, 300, 8);    // time bar
+  ctx.fillStyle = "#fff"; ctx.fillRect(W / 2 - 150, 66, 300 * Math.max(0, timeLeft / 45), 8);
+  if (combo > 1) txt(`Combo x${(1 + Math.min(combo, 12) * 0.15).toFixed(2)}`, 20, 70, 20, "#ffe27a", "left");
+  // dash button (also tap this on phones)
+  const r = player.cool > 0 ? 1 - player.cool / mods.cd : 1;
+  ctx.fillStyle = "rgba(0,0,0,.45)"; ctx.beginPath(); ctx.arc(740, 550, 38, 0, 6.28); ctx.fill();
+  ctx.strokeStyle = r >= 1 ? "#7dff7d" : "#fff"; ctx.lineWidth = 5; ctx.beginPath();
+  ctx.arc(740, 550, 38, -1.57, -1.57 + 6.28 * r); ctx.stroke();
+  txt("DASH", 740, 556, 15);
+  if (player.buff > 0) txt(`BOUNCE BACK! 2x points  ${player.buff.toFixed(1)}s`, 20, 104, 20, "#7dff7d", "left");
+  if (retry > 0) txt("Second chance ready", 20, 585, 16, "#7dff7d", "left");
+}
+function draw() {
+  ctx.save();
+  if (shake > 0) ctx.translate(rnd(-shake, shake), rnd(-shake, shake));
+  drawBG();
+  if (state !== "title") {
+    plots.forEach(drawCrop);
+    const list = [...crows.map(c => ({ y: c.y, f: () => drawCrow(c) })), { y: player.y, f: drawPlayer }].sort((a, b) => a.y - b.y);
+    list.forEach(o => o.f());
+    crows.filter(c => c.st === "in").forEach(c => { ctx.fillStyle = "rgba(255,60,60,.5)"; ctx.beginPath(); ctx.arc(c.plot.x, c.plot.y - 30, 5 + Math.sin(Date.now() / 100) * 2, 0, 6.28); ctx.fill(); });
+  }
+  crows.filter(c => c.st === "dive").forEach(c => txt("!", c.x, c.y - 26, 28, "#ff5a4a"));
+  parts.forEach(p => { ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.size, p.size); });
+  ctx.globalAlpha = 1;
+  floats.forEach(f => { ctx.globalAlpha = Math.max(0, f.life); txt(f.txt, f.x, f.y, 20, f.color); });
+  ctx.globalAlpha = 1;
+  if (state === "play") {
+    const p = 1 - timeLeft / 45;
+    ctx.fillStyle = `rgba(255,110,40,${p * p * 0.22})`; ctx.fillRect(0, 0, W, H);
+    drawHUD();
+  }
+  if (state === "title") {
+    ctx.fillStyle = "rgba(25,12,4,.6)"; ctx.fillRect(0, 0, W, H);
+    txt("HARVEST RUSH", W / 2, 230, 74, "#ffb43a");
+    txt("Pick ripe crops. Dash crows before they bonk you.", W / 2, 290, 24);
+    txt("Knocked flat? BOUNCE BACK with 2x points.", W / 2, 322, 24, "#7dff7d");
+    txt("Move: WASD / arrows / hold finger     Dash: Space", W / 2, 390, 18, "#f5deb3", "center", "normal");
+    txt(Date.now() % 1000 < 650 ? "Tap or press Space to start" : "", W / 2, 460, 28, "#fff");
+    if (best) txt("Best: " + best, W / 2, 510, 22, "#ffe27a");
+  }
+  if (state === "up") {
+    ctx.fillStyle = "rgba(25,12,4,.75)"; ctx.fillRect(0, 0, W, H);
+    txt(`Day ${day} complete!`, W / 2, 130, 52, "#7dff7d");
+    txt(`Score ${score}   Choose an upgrade (1 / 2 / 3)`, W / 2, 190, 22);
+    cards.forEach((c, i) => {
+      ctx.fillStyle = "#f5e6c0"; ctx.strokeStyle = "#8a5a1e"; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.roundRect(c.x, c.y, c.w, c.h, 14); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#3a2410"; ctx.textAlign = "center";
+      ctx.font = `bold 26px ${FONT}`; ctx.fillText(c.u.n, c.x + c.w / 2, c.y + 70);
+      ctx.font = `18px ${FONT}`;
+      const words = c.u.d.split(" "); let line = "", yy = c.y + 110;
+      words.forEach(w => { if ((line + w).length > 17) { ctx.fillText(line, c.x + c.w / 2, yy); line = ""; yy += 24; } line += w + " "; });
+      ctx.fillText(line, c.x + c.w / 2, yy);
+      ctx.font = `bold 20px ${FONT}`; ctx.fillStyle = "#a33"; ctx.fillText(String(i + 1), c.x + c.w / 2, c.y + c.h - 18);
+    });
+  }
+  if (state === "bb") {
+    ctx.fillStyle = "rgba(25,12,4,.75)"; ctx.fillRect(0, 0, W, H);
+    txt("BOUNCE BACK!", W / 2, 230, 64, "#7dff7d");
+    txt("You missed the quota, so the day starts over.", W / 2, 292, 24);
+    txt(`Score reset to ${score}. This second chance is used up.`, W / 2, 326, 22, "#f5deb3", "center", "normal");
+    txt("Tap or press Space to go again", W / 2, 410, 26);
+  }
+  if (state === "over") {
+    ctx.fillStyle = "rgba(25,12,4,.78)"; ctx.fillRect(0, 0, W, H);
+    txt("The crows win.", W / 2, 220, 60, "#ff6b4a");
+    txt(`You reached Day ${day}`, W / 2, 285, 30);
+    txt(`Score ${score}     Best ${best}`, W / 2, 335, 30, "#ffe27a");
+    txt(`Quota missed: ${dayScore} / ${quota}`, W / 2, 380, 20, "#f5deb3", "center", "normal");
+    txt("Tap or press Space to try again", W / 2, 460, 24);
+  }
+  ctx.restore();
+}
+
+// ---------- game loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); draw(); requestAnimationFrame(loop);
+}
+start(); state = "title"; requestAnimationFrame(loop);
+</script>
+</body>
+</html>
